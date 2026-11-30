@@ -4,6 +4,8 @@ import base64
 import re
 import time
 from collections.abc import Callable
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from functools import partial
 
 from emailforwardparser import forward_parser as fp, loop, regexs, utils
@@ -32,6 +34,15 @@ def raw_email(
         + "Content-Transfer-Encoding: base64\n\n"
         + f"{encoded}\n"
     )
+
+
+def raw_emails(body: str) -> tuple[str, str]:
+    """A forward with this body as a single text part, and as a part of a multipart."""
+    multipart = MIMEMultipart()
+    multipart["From"] = "Forwarder <forwarder@example.com>"
+    multipart["Subject"] = "Fwd: s"
+    multipart.attach(MIMEText(body, "plain", "utf-8"))
+    return raw_email("Fwd: s", body), multipart.as_string()
 
 
 def test_forwarded_body_ending_on_from_line_does_not_crash() -> None:
@@ -216,3 +227,83 @@ def test_a_from_whose_encoded_name_decodes_to_a_line_break_is_read_without_raisi
     original = client.get_original_eml(raw)
     assert original["Send-To"] == "jane@example.com"
     assert original["eml"].startswith(raw.splitlines()[0])
+
+
+def test_eight_bit_text_in_a_str_is_read_as_written() -> None:
+    """Given a `str`, the email package turned the non-ASCII text of a part into Latin-1 bytes
+    and backslash-u escapes before decoding it: "café €" read as "caf", U+FFFD and "\\u20ac"."""
+    body = f"note\n\n{GMAIL_SEPARATOR}\nFrom: Jörg <jorg@example.com>\nSubject: s\n\ncafé €\n"
+    raw = (
+        "From: Forwarder <forwarder@example.com>\nSubject: Fwd: s\nMIME-Version: 1.0\n"
+        "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n" + body
+    )
+    client = EmailParserClient()
+
+    metadata = client.get_original_metadata(raw)
+    assert metadata.email.body == "café €"
+    assert metadata.email.from_ == MailboxResult("Jörg", "jorg@example.com")
+    # Quoted-printable that leaves non-ASCII text in place: that text is read as UTF-8.
+    quoted = raw.replace("8bit", "quoted-printable").replace("café €", "café =E2=82=AC")
+    assert client.get_original_metadata(quoted).email.body == "café €"
+    # A part that is not text decodes with its charset, else UTF-8.
+    binary = quoted.replace("text/plain; charset=utf-8", "application/x-note")
+    assert client._get_part_text(client._parse_message(binary)).endswith("café €\n")
+    # A `str` made with surrogate escapes still reads as the bytes they stand for.
+    for cte in ("8bit", "quoted-printable"):
+        escaped = (
+            "Subject: s\nContent-Type: text/plain; charset=latin-1\n"
+            f"Content-Transfer-Encoding: {cte}\n\ncaf\udce9=20\n"
+        )
+        assert client._get_part_text(client._parse_message(escaped)).startswith("café")
+
+
+def test_eight_bit_eml_attachment_in_a_str_is_read_as_written() -> None:
+    raw = (
+        'From: F <f@example.com>\nContent-Type: multipart/mixed; boundary="b"\n\n--b\n'
+        "Content-Type: application/octet-stream\n"
+        'Content-Disposition: attachment; filename="saved.eml"\n'
+        "Content-Transfer-Encoding: 8bit\n\nSubject: Café\n\nBody é\n--b--\n"
+    )
+
+    assert EmailParserClient().get_original_eml(raw)["eml"] == "Subject: Café\n\nBody é"
+
+
+def test_rebuilt_email_keeps_a_date_that_is_not_an_rfc_5322_date() -> None:
+    """The Date header class wrote a date it cannot read, such as Gmail's, as an empty header.
+    A date that is not ASCII takes a UTF-8 header: a Date header holds no encoded word."""
+    client = EmailParserClient()
+    for date, written in [
+        ("Mon, 1 Jan 2024 at 12:00 PM", "Mon, 1 Jan 2024 at 12:00 PM"),
+        ("26. října 2021 14:25:08 GMT+3", "26. října 2021 14:25:08 GMT+3"),
+        ("Mon, 1 Jan 2024 12:00:00 +0000", "Mon, 01 Jan 2024 12:00:00 +0000"),
+    ]:
+        body = (
+            f"hi\n\n{GMAIL_SEPARATOR}\nFrom: Jane <jane@example.com>\nDate: {date}\n"
+            "Subject: s\n\nbody\n"
+        )
+        for raw in raw_emails(body):
+            eml = client.get_original_eml(raw)["eml"]
+            assert f"Date: {written}\n" in eml
+            assert client.get_original_metadata(eml).email.date == written
+
+
+def test_rebuilt_email_writes_headers_that_cannot_be_encoded_words() -> None:
+    """formataddr() raised on an address that is not ASCII (RFC 6532), and the default policy
+    refused to write one, or a name without an address that is not ASCII (HeaderWriteError).
+    A name without an address with a comma in it read back as two mailboxes."""
+    body = (
+        f"hi\n\n{GMAIL_SEPARATOR}\nFrom: Jörg <jörg@exämple.com>\nSubject: s\n"
+        "To: bob@exämple.com\nCc: Müller, Hans\n\nbody\n"
+    )
+    client = EmailParserClient()
+    for raw in raw_emails(body):
+        eml = client.get_original_eml(raw)["eml"]
+        original = client.get_original_metadata(eml).email
+
+        assert 'CC: "Müller, Hans"\n' in eml
+        assert original.from_ == MailboxResult("Jörg", "jörg@exämple.com")
+        assert original.to == [MailboxResult("", "bob@exämple.com")]
+        assert original.cc == [MailboxResult("Müller, Hans", "")]
+    assert client._format_addresses([MailboxResult('Say "hi" \\ (x)', "")]) == (
+        '"Say \\"hi\\" \\\\ (x)"'
+    )

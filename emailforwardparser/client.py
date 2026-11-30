@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import logging
+import re
 from email import policy
 from email.errors import HeaderParseError
 from email.header import decode_header, make_header
+from email.headerregistry import BaseHeader, HeaderRegistry
 from email.message import EmailMessage, Message
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.parser import Parser
-from email.utils import formataddr, getaddresses
-from typing import TypedDict
+from email.policy import EmailPolicy
+from email.utils import formataddr, getaddresses, parsedate_to_datetime
+from typing import TypedDict, cast
 
 from emailforwardparser import forward_parser as fp
 
@@ -21,6 +25,16 @@ ParsedEmail = TypedDict(
 )
 
 LOGGER = logging.getLogger(__name__)
+
+# The transfer encodings of text: a part with neither holds 8-bit text as written.
+TRANSFER_ENCODINGS = ("quoted-printable", "base64")
+
+# The characters for which formataddr() quotes a name, and those it escapes in the quotes.
+NAME_SPECIALS = re.compile(r'[][\\()<>@,:;".]')
+NAME_ESCAPES = re.compile(r'[\\"]')
+
+# Builds every header as unstructured text.
+TEXT_HEADERS = HeaderRegistry(use_default_map=False)
 
 
 class EmailParserClient:
@@ -126,13 +140,14 @@ class EmailParserClient:
     def _build_original_email(
         self, metadata: fp.OriginalMetadata, message: Message
     ) -> EmailMessage | MIMEMultipart:
+        rebuilt_policy = self._rebuilt_policy(metadata)
         if not message.is_multipart():
-            result_message = EmailMessage()
+            result_message = EmailMessage(policy=rebuilt_policy)
             self._set_headers(metadata, result_message)
             result_message.set_content(metadata.body or "")
             return result_message
 
-        result = MIMEMultipart()
+        result = MIMEMultipart(policy=rebuilt_policy)
         self._set_headers(metadata, result)
 
         mt = MIMEText(metadata.body or "", _subtype="plain", _charset="utf-8")
@@ -157,9 +172,22 @@ class EmailParserClient:
                 result.attach(part)
         return result
 
+    def _rebuilt_policy(self, metadata: fp.OriginalMetadata) -> EmailPolicy[EmailMessage]:
+        """The policy the original email is written with: `policy.default`, with UTF-8 headers
+        (RFC 6532) when a header that cannot hold an encoded word is not ASCII: an address, a
+        name without an address (which the header holds as written), or a date. The default
+        policy refuses to write such an address (HeaderWriteError).
+        """
+        addresses = [
+            self._format_addresses(m) for m in ([metadata.from_], metadata.to, metadata.cc)
+        ]
+        return policy.default.clone(
+            utf8=not all(header.isascii() for header in [metadata.date, *addresses])
+        )
+
     def _set_headers(self, metadata: fp.OriginalMetadata, result: EmailMessage | Message) -> None:
         if metadata.date:
-            result["Date"] = self._header_value(metadata.date)
+            result["Date"] = self._date_header(self._header_value(metadata.date))
         from_header = self._format_addresses([metadata.from_])
         if from_header:
             result["From"] = self._header_value(from_header)
@@ -170,6 +198,18 @@ class EmailParserClient:
             result["To"] = self._header_value(to_header)
         if metadata.cc:
             result["CC"] = self._header_value(self._format_addresses(metadata.cc))
+
+    @staticmethod
+    def _date_header(value: str) -> str | BaseHeader:
+        """The date as written. The Date header class reads one that is not an RFC 5322 date
+        (Gmail's "Mon, 1 Jan 2024 at 12:00 PM", a date in another language) as no date and
+        writes an empty header, so such a date is set as unstructured text.
+        """
+        try:
+            parsedate_to_datetime(value)
+        except ValueError:
+            return TEXT_HEADERS("Date", value)
+        return value
 
     def _header_value(self, value: str) -> str:
         # Parsed values come from message text, which may hold any Unicode line
@@ -182,10 +222,28 @@ class EmailParserClient:
             name = contact.name.strip()
             address = contact.address.strip()
             if address:
-                addresses.append(formataddr((name, address)) if name else address)
+                addresses.append(self._formataddr(name, address) if name else address)
             elif name:
-                addresses.append(name)
+                addresses.append(self._quote_name(name))
         return ", ".join(addresses)
+
+    @staticmethod
+    def _quote_name(name: str) -> str:
+        """A name without an address, quoted as formataddr() quotes a name, so the header holds
+        one name: "Smith, John" would otherwise be two mailboxes, and "(...)" a comment.
+        """
+        if NAME_SPECIALS.search(name):
+            return '"{}"'.format(NAME_ESCAPES.sub(r"\\\g<0>", name))
+        return name
+
+    @staticmethod
+    def _formataddr(name: str, address: str) -> str:
+        """formataddr(), which refuses an address that is not ASCII (RFC 6532): the name is
+        written as formataddr() writes it, and the address as it is.
+        """
+        if address.isascii():
+            return formataddr((name, address))
+        return formataddr((name, "")).removesuffix("<>") + f"<{address}>"
 
     def _get_forwarded_metadata(self, message: Message) -> fp.ForwardMetadata:
         body = self._get_body(message)
@@ -230,7 +288,7 @@ class EmailParserClient:
             if content_type == "application/octet-stream":
                 file_name = part.get_filename()
                 if file_name and file_name.lower().endswith(".eml"):
-                    payload = part.get_payload(decode=True)
+                    payload = self._decoded_payload(part)
                     if isinstance(payload, bytes):
                         return self._decode_bytes(payload, part.get_content_charset())
                     if isinstance(payload, str):
@@ -293,7 +351,57 @@ class EmailParserClient:
                 contacts.append(fp.prepare_mailbox(name, address))
         return contacts
 
+    @staticmethod
+    def _transfer_encoding(part: Message) -> str:
+        cte = part.get("content-transfer-encoding", "")
+        return str(getattr(cte, "cte", cte)).strip().lower()
+
+    @staticmethod
+    def _text_payload(part: Message) -> str | None:
+        """The payload as parsed when it is non-ASCII text, which a message parsed from a `str`
+        holds as text; `None` otherwise.
+
+        Read as parsed: get_payload() first decodes surrogate escapes (a `str` made from bytes
+        with "surrogateescape") with the part's charset, and those stand for bytes, which the
+        email package already reads right.
+        """
+        payload = getattr(part, "_payload", None)
+        if not isinstance(payload, str) or payload.isascii():
+            return None
+        try:
+            payload.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        return payload
+
+    @staticmethod
+    def _utf8_payload(part: Message, text: str) -> bytes:
+        """The payload with its transfer encoding undone, its text read as UTF-8.
+
+        `get_payload(decode=True)` first turns the non-ASCII characters of a `str` payload into
+        Latin-1 bytes and backslash-u escapes (raw-unicode-escape): "café €" read as "caf",
+        U+FFFD, a space and the six characters of the euro sign's escape.
+        """
+        utf8 = copy.copy(part)
+        utf8.set_payload(text.encode("utf-8"))
+        # A payload of bytes decodes to bytes, whatever its transfer encoding.
+        return cast(bytes, utf8.get_payload(decode=True))
+
+    def _decoded_payload(self, part: Message) -> object:
+        """`part.get_payload(decode=True)`, with non-ASCII text in a `str` read as UTF-8."""
+        text = self._text_payload(part)
+        return part.get_payload(decode=True) if text is None else self._utf8_payload(part, text)
+
     def _get_part_text(self, part: Message) -> str:
+        text = self._text_payload(part)
+        if text is not None:
+            if self._transfer_encoding(part) not in TRANSFER_ENCODINGS:
+                # 8-bit text, which the `str` holds as text already.
+                return text
+            maintype = part.get_content_maintype()
+            charset = part.get_content_charset("ascii" if maintype == "text" else None)
+            return self._decode_bytes(self._utf8_payload(part, text), charset)
+
         get_content = getattr(part, "get_content", None)
         if callable(get_content):
             try:
