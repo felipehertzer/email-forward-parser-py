@@ -14,6 +14,8 @@ CARRIAGE_RETURN = re.compile(r"\r\n?")
 BYTE_ORDER_MARK = re.compile(r"\uFEFF")
 TRAILING_NON_BREAKING_SPACE = re.compile(r"(?m)\xA0$")
 NON_BREAKING_SPACE = re.compile(r"(?m)\xA0")
+# The next line that is not blank.
+NEXT_LINE = re.compile(r"\s*(.*)")
 
 SUBJECT = [
     # Outlook Live / 365 (cs, en, hr, hu, sk), Yahoo Mail (all locales)

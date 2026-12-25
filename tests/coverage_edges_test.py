@@ -332,11 +332,12 @@ Original body.
 
 def test_original_body_and_header_fallbacks() -> None:
     assert fp.parse_original_body("Subject: Hello\nbody") == "body"
+    assert fp.parse_original_body("From: Jane\nSubject: Hello") == ""
     assert fp.parse_original_body("No headers\nbody") == "No headers\nbody"
     assert fp.parse_original_body("Reply-To: reply@example.com\n\nreply body") == "reply body"
     assert fp.parse_original_subject("prefix Subject: Lax subject") == "Lax subject"
     assert fp.parse_original_subject("No subject") == ""
-    assert fp.parse_original_date("No date", "Date: Today") == "Today"
+    assert fp.parse_original_date("Date: Today", "") == "Today"
     assert fp.parse_original_date("Subject: s\nSent: Yesterday", "") == "Yesterday"
     assert fp.parse_original_date("prefix Sent: Yesterday", "") == "Yesterday"
     assert fp.parse_original_date("Subject: s", "") == ""
@@ -345,36 +346,31 @@ def test_original_body_and_header_fallbacks() -> None:
 def test_original_sender_recipient_and_cc_fallbacks() -> None:
     separator = 'On Mon, 1 Jan 2024, "Jane Doe" <jane@example.com> wrote:'
 
-    assert fp.parse_original_from(
-        "Subject: x", "From: Jane Doe <jane@example.com>"
-    ) == fp.MailboxResult("Jane Doe", "jane@example.com")
-    assert fp.parse_original_from(
-        "From: Jane Doe", "From: Jane Doe <jane@example.com>"
-    ) == fp.MailboxResult("Jane Doe", "jane@example.com")
     assert fp.parse_original_from("No from here", separator) == fp.MailboxResult(
         "Jane Doe", "jane@example.com"
     )
+    assert fp.parse_original_from("From: Bob <bob@example.com>", separator) == fp.MailboxResult(
+        "Jane Doe", "jane@example.com"
+    )
     assert fp.parse_original_date("No date", separator) == "Mon, 1 Jan 2024"
+    assert fp.parse_original_date("Date: Friday", separator) == "Mon, 1 Jan 2024"
     assert fp.parse_original_from(
         "prefix From: Jane Doe <jane@example.com>", ""
     ) == fp.MailboxResult("Jane Doe", "jane@example.com")
-    assert fp.parse_original_from("No from", "No from") == fp.MailboxResult()
-    assert fp.parse_original_to("Subject: x", "To: Bob <bob@example.com>") == [
-        fp.MailboxResult("Bob", "bob@example.com")
-    ]
-    assert fp.parse_original_to("To: Bob", "To: Bob <bob@example.com>") == [
-        fp.MailboxResult("Bob", "bob@example.com")
-    ]
+    assert fp.parse_original_from("No from", "----- Forwarded Message -----") == fp.MailboxResult()
+    assert fp.parse_original_to("Subject: x") == []
     assert fp.parse_original_to(
-        "Subject: s\nSent: d\nCc: c@example.com\nTo: Bob <bob@example.com>", ""
+        "Subject: s\nSent: d\nCc: c@example.com\nTo: Bob <bob@example.com>"
     ) == [fp.MailboxResult("Bob", "bob@example.com")]
-    assert fp.parse_original_cc("Subject: s\nSent: d\nCc: c@example.com", "") == [
+    assert fp.parse_original_cc("Subject: s\nSent: d\nCc: c@example.com") == [
         fp.MailboxResult("", "c@example.com")
     ]
 
 
 def test_mailbox_and_loop_utility_edges() -> None:
-    assert fp.parse_subject("Plain subject") == ""
+    assert fp.parse_subject("Plain subject") is None
+    assert fp.parse_subject("Fwd: Plain subject") == "Plain subject"
+    assert fp.parse_subject("Fwd:") == ""
     assert fp.parse_mailbox(regexs.ORIGINAL_TO, "No recipient") == []
     assert fp.parse_mailbox(regexs.ORIGINAL_TO, "To: not a valid recipient") == [
         fp.MailboxResult("not a valid recipient", "")
@@ -386,23 +382,8 @@ def test_mailbox_and_loop_utility_edges() -> None:
     assert fp.parse_body("plain body", False) == fp.ParseBodyResult()
     assert fp.get_forwarded_metadata("plain body", "Plain subject").forwarded is False
     assert loop.loop_regexes_replace([re.compile("missing")], "keep") == "keep"
-    assert loop.loop_regexes_split([re.compile("a"), re.compile("b")], "xxb aa", False) == [
-        "xxb ",
-        "a",
-        "a",
-    ]
-
-
-def test_utils_regex_helpers_cover_empty_limited_and_duplicate_splits() -> None:
-    named = re.compile(r"(?P<name>Jane)")
-    missing = re.compile(r"(?P<name>Missing)")
-    repeated = re.compile(r"^(a)")
-
-    assert utils.find_named_matches(named, "Jane") == {"name": "Jane"}
-    assert utils.find_named_matches(missing, "Jane") == {}
-    assert utils.find_all_string_submatch_index(re.compile("a"), "banana", 1) == [[1, 2]]
-    assert utils.split_with_regexp(re.compile("z"), "abc") == ["abc"]
-    assert utils.split_with_regexp(repeated, "abc") == ["", "a", "bc"]
+    assert loop.loop_regexes_match([re.compile("c"), re.compile("(x)?b")], "abc") == ["b", ""]
+    assert loop.loop_regexes_match([re.compile("z")], "abc") == []
     assert utils.is_graphic("\n") is True
 
 
@@ -425,6 +406,6 @@ def test_parser_unusual_empty_match_paths() -> None:
 
     with patch(
         "emailforwardparser.forward_parser.loop.loop_regexes_match",
-        return_value=(["To:", ""], None),
+        return_value=["To:", ""],
     ):
         assert fp.parse_mailbox(regexs.ORIGINAL_TO, "To:") == []

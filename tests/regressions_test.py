@@ -198,12 +198,17 @@ def test_lax_patterns_scan_whitespace_runs_once() -> None:
     assert loop.loop_regexes_replace(regexs.ORIGINAL_DATE_LAX, "To: a Sent: b") == "To: a"
 
 
-def test_loop_regexes_match_keeps_earliest_then_first_listed() -> None:
+def test_first_match_keeps_earliest_then_first_listed() -> None:
+    def pattern(regexes: list[re.Pattern[str]], text: str) -> re.Pattern[str]:
+        match = loop.first_match(regexes, text)
+        assert match is not None
+        return match.re
+
     later, earlier, tie = re.compile("c"), re.compile("b"), re.compile("bc")
 
-    assert loop.loop_regexes_match([earlier, later], "abc") == (["b"], earlier)
-    assert loop.loop_regexes_match([later, earlier], "abc") == (["b"], earlier)
-    assert loop.loop_regexes_match([earlier, tie], "bc") == (["b"], earlier)
+    assert pattern([earlier, later], "abc") is earlier
+    assert pattern([later, earlier], "abc") is earlier
+    assert pattern([earlier, tie], "bc") is earlier
 
 
 def test_a_from_whose_encoded_name_decodes_to_a_line_break_is_read_without_raising() -> None:

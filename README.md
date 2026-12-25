@@ -13,6 +13,8 @@ need to recover the original sender, recipients, subject, sent date, and body.
 - Parses forwarded bodies from Gmail, Apple Mail, Outlook/Office 365, Thunderbird,
   Yahoo Mail, HubSpot, Missive, IONOS, and several localized clients.
 - Extracts original metadata: `From`, `To`, `Cc`, `Subject`, `Date`, and body.
+- Reads a forwarded thread as the message that was forwarded: the headers are its own, and
+  the messages it quotes stay in its body.
 - Parses full `.eml` messages with MIME decoding.
 - Handles quoted-printable/base64 text bodies and attached `message/rfc822` or
   `.eml` attachments.
